@@ -5,24 +5,23 @@ import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 
-const {MONGODB_URI, JWT_SECRET, ADMIN_PASSWORD, PORT = 3000, HOSPITAL_TIME_ZONE = 'Asia/Kolkata'} = process.env;
+const {MONGODB_URI, JWT_SECRET, ADMIN_PASSWORD, PORT = 3000, HOST, HOSPITAL_TIME_ZONE = 'Asia/Kolkata'} = process.env;
 if (!MONGODB_URI || !JWT_SECRET || JWT_SECRET.length < 32) throw Error('Set MONGODB_URI and a JWT_SECRET of at least 32 characters.');
-const client = await new MongoClient(MONGODB_URI).connect();
+const client = await new MongoClient(MONGODB_URI,{serverSelectionTimeoutMS:5000}).connect();
 const db = client.db();
 const tickets = db.collection('tickets');
 const sequences = db.collection('sequences');
 const staff = db.collection('staff');
 const departments = db.collection('departments');
 const rooms = db.collection('rooms');
+const queueOrder = {queuedAt:1,day:1,sequence:1,_id:1};
+try {
 await tickets.createIndex({department:1, day:1, sequence:1}, {unique:true});
 await tickets.createIndex({activeRoom:1}, {unique:true, sparse:true});
-await tickets.createIndex({department:1, status:1, queuedAt:1, _id:1});
+await tickets.createIndex({department:1,status:1,...queueOrder});
 await tickets.createIndex({trackingKey:1}, {unique:true});
 await departments.createIndex({code:1}, {unique:true});
 
-function hash(password, salt = randomBytes(16).toString('hex')) {
-  return salt + ':' + scryptSync(password, salt, 64).toString('hex');
-}
 if (!await staff.findOne({_id:'admin'})) {
   if (typeof ADMIN_PASSWORD !== 'string' || ADMIN_PASSWORD.length < 12) throw Error('Set an ADMIN_PASSWORD of at least 12 characters to bootstrap the administrator.');
   await staff.updateOne({_id:'admin'},{$setOnInsert:{role:'admin',password:hash(ADMIN_PASSWORD),department:null}},{upsert:true});
@@ -30,6 +29,14 @@ if (!await staff.findOne({_id:'admin'})) {
 await departments.updateOne({_id:'opd'},{$setOnInsert:{code:'OPD',name:'General Outpatient'}},{upsert:true});
 for (const n of [1,2]) {
   await rooms.updateOne({_id:'opd-'+n},{$setOnInsert:{department:'opd',name:'Room '+n,open:true}},{upsert:true});
+}
+} catch (error) {
+  await client.close();
+  throw error;
+}
+
+function hash(password, salt = randomBytes(16).toString('hex')) {
+  return salt + ':' + scryptSync(password, salt, 64).toString('hex');
 }
 
 const app = express();
@@ -43,6 +50,10 @@ const required = (value,label,max=80) => {
 };
 const dayFormat = new Intl.DateTimeFormat('en-CA',{timeZone:HOSPITAL_TIME_ZONE,year:'numeric',month:'2-digit',day:'2-digit'});
 const dayOf = date => dayFormat.format(date);
+function validDay(day) {
+  if(typeof day!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(day)) || new Date(day).toISOString().slice(0,10)!==day) fail(400,'Use a valid date.');
+  return day;
+}
 const date = () => new Date();
 const getDepartment = async id => await departments.findOne({_id:id}) ?? fail(404,'Department not found.');
 const getRoom = async id => await rooms.findOne({_id:id}) ?? fail(404,'Room not found.');
@@ -50,6 +61,7 @@ const getTicket = async id => await tickets.findOne({_id:id}) ?? fail(404,'Token
 const event = (action, actor, details = {}) => ({action,actor,at:date(),...details});
 const safeStaff = ({password, ...account}) => account;
 const safeTicket = ({trackingKey, history, ...ticket}) => ticket;
+const dailyReportDefaults = {total:0,completed:0,cancelled:0,noShows:0,averageWaitMinutes:null,averageServiceMinutes:null};
 
 function auth(...roles) {
   return async (req,_res,next) => {
@@ -157,7 +169,7 @@ app.get('/api/tokens',reception,async (req,res)=>{
 });
 app.get('/api/departments/:id/queue',employee,async (req,res)=>{
   checkDepartment(req.user,req.params.id);
-  const list=await tickets.find({department:req.params.id,status:'WAITING'}).sort({queuedAt:1,_id:1}).toArray();
+  const list=await tickets.find({department:req.params.id,status:'WAITING'}).sort(queueOrder).toArray();
   res.json(list.map(safeTicket));
 });
 app.post('/api/rooms/:id/call-next',operator,async (req,res)=>{
@@ -169,7 +181,7 @@ app.post('/api/rooms/:id/call-next',operator,async (req,res)=>{
     {department:room.department,status:'WAITING'},
     {$set:{status:'CALLED',activeRoom:room._id,calledAt:now,lastCalledAt:now},
      $push:{history:event('CALLED',req.user._id,{room:room._id})}},
-    {sort:{queuedAt:1,_id:1},returnDocument:'after'});
+    {sort:queueOrder,returnDocument:'after'});
   if(!token) fail(409,'No patients are waiting.');
   res.json(safeTicket(token));
 });
@@ -223,7 +235,11 @@ app.get('/api/tracking/:key',async (req,res)=>{
   const department=await getDepartment(ticket.department);
   const room=ticket.activeRoom ? await getRoom(ticket.activeRoom) : null;
   const ahead=ticket.status==='WAITING' ? await tickets.countDocuments({department:ticket.department,status:'WAITING',
-    $or:[{queuedAt:{$lt:ticket.queuedAt}},{queuedAt:ticket.queuedAt,_id:{$lt:ticket._id}}]}) : null;
+    $or:[
+      {queuedAt:{$lt:ticket.queuedAt}},
+      {queuedAt:ticket.queuedAt,day:{$lt:ticket.day}},
+      {queuedAt:ticket.queuedAt,day:ticket.day,sequence:{$lt:ticket.sequence}}
+    ]}) : null;
   res.json({number:ticket.number,status:ticket.status,department:department.name,room:room?.name,ahead});
 });
 app.get('/api/display/:id',async (req,res)=>{
@@ -236,10 +252,9 @@ app.get('/api/display/:id',async (req,res)=>{
   const names=new Map(roomList.map(room=>[room._id,room.name]));
   res.json({department:department.name,waiting,calling:calling.map(ticket=>({number:ticket.number,room:names.get(ticket.activeRoom)}))});
 });
-app.get('/api/reports/daily',admin,async (req,res)=>{
-  const day=req.query.day || dayOf(date());
-  if(typeof day!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(day)) || new Date(day).toISOString().slice(0,10)!==day) fail(400,'Use a valid date.');
-  const department=req.query.departmentId ? (await getDepartment(required(req.query.departmentId,'department')))._id : null;
+async function dailyReport(query) {
+  const day=validDay(query.day || dayOf(date()));
+  const department=query.departmentId ? (await getDepartment(required(query.departmentId,'department')))._id : null;
   const [summary]=await tickets.aggregate([
     {$match:{day,...(department ? {department} : {})}},
     {$group:{_id:null,total:{$sum:1},
@@ -251,11 +266,52 @@ app.get('/api/reports/daily',admin,async (req,res)=>{
     }},
     {$project:{_id:0}}
   ]).toArray();
-  res.json({day,department,...(summary ?? {total:0,completed:0,cancelled:0,noShows:0,averageWaitMinutes:null,averageServiceMinutes:null})});
+  return {day,department,...(summary ?? dailyReportDefaults)};
+}
+const csvCell = value => {
+  const text=value===null || value===undefined ? '' : String(value);
+  return '"'+text.replaceAll('"','""')+'"';
+};
+app.get('/api/reports/daily',admin,async (req,res)=>{
+  res.json(await dailyReport(req.query));
 });
-app.get('/api/audit-events',admin,async (_req,res)=>{
-  res.json(await tickets.aggregate([{$unwind:'$history'},{$sort:{'history.at':-1,_id:1}},{$limit:100},
-    {$project:{_id:0,token:'$number',event:'$history'}}]).toArray());
+app.get('/api/reports/daily.csv',admin,async (req,res)=>{
+  const summary=await dailyReport(req.query);
+  const columns=['day','department','total','completed','cancelled','noShows','averageWaitMinutes','averageServiceMinutes'];
+  const csv=[columns,columns.map(column=>summary[column])].map(row=>row.map(csvCell).join(',')).join('\r\n')+'\r\n';
+  res.type('text/csv; charset=utf-8');
+  res.attachment('daily-report-'+summary.day+'.csv');
+  res.send(csv);
+});
+app.get('/api/audit-events',admin,async (req,res)=>{
+  const {departmentId,day,number,page='1',limit='25'}=req.query;
+  if(typeof page!=='string' || !/^[1-9]\d{0,5}$/.test(page) ||
+     typeof limit!=='string' || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit)>100) fail(400,'Use valid pagination values.');
+  const department=departmentId ? (await getDepartment(required(departmentId,'department')))._id : null;
+  const tokenNumber=number ? required(number,'token number').toUpperCase() : null;
+  const filter={};
+  if(day) filter.eventDay=validDay(day);
+  if(department) filter.$or=[{eventDepartment:department},{'event.from':department}];
+  if(tokenNumber) filter.$and=[{$or:[{token:tokenNumber},{'event.previousNumber':tokenNumber}]}];
+  const items=await tickets.aggregate([
+    {$set:{event:'$history'}},
+    {$unwind:{path:'$event',includeArrayIndex:'eventIndex'}},
+    {$set:{nextTransfer:{$first:{$filter:{
+      input:{$slice:['$history',{$add:['$eventIndex',1]},{$size:'$history'}]},
+      cond:{$eq:['$$this.action','TRANSFERRED']}
+    }}}}},
+    {$set:{
+      eventDay:{$dateToString:{date:'$event.at',format:'%Y-%m-%d',timezone:HOSPITAL_TIME_ZONE}},
+      eventDepartment:{$ifNull:['$event.to','$event.department','$nextTransfer.from','$department']},
+      token:{$ifNull:['$nextTransfer.previousNumber','$number']}
+    }},
+    {$match:filter},
+    {$sort:{'event.at':-1,_id:1,eventIndex:1}},
+    {$skip:(Number(page)-1)*Number(limit)},
+    {$limit:Number(limit)+1},
+    {$project:{_id:0,id:{$concat:[{$toString:'$_id'},':',{$toString:'$eventIndex'}]},token:1,event:1}}
+  ]).toArray();
+  res.json({items:items.slice(0,Number(limit)),page:Number(page),hasNext:items.length>Number(limit)});
 });
 app.use('/api',(_req,_res)=>fail(404,'API route not found.'));
 if(existsSync(resolve('dist','index.html'))){
@@ -268,4 +324,6 @@ app.use((error,_req,res,_next)=>{
   if(status>=500) console.error(error);
   res.status(status).json({error:status>=500 ? 'Something went wrong. Try again.' : error.message});
 });
-app.listen(PORT,()=>console.log('QueuePulse API listening on '+PORT));
+export const server = app.listen(Number(PORT),HOST);
+server.once('listening',()=>console.log('QueuePulse API listening on '+server.address().port));
+server.once('close',()=>{void client.close();});

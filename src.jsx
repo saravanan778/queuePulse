@@ -11,28 +11,28 @@ async function api(url,method='GET',body) {
     method,headers:{...(state.token ? {Authorization:'Bearer '+state.token} : {}),...(body ? {'Content-Type':'application/json'} : {})},
     body:body ? JSON.stringify(body) : undefined
   });
-  const data=await response.json();
-  if(!response.ok) throw Object.assign(new Error(data.error),{status:response.status});
+  const data=await response.json().catch(()=>null);
+  if(!response.ok || data===null) throw Object.assign(new Error(data?.error||'QueuePulse API is unavailable. Try again shortly.'),{status:response.status});
   return data;
 }
 function useData(url, interval=0){
-  const [data,setData]=useState(null);
+  const [result,setResult]=useState(null);
   const [error,setError]=useState('');
   const [revision,refresh]=useState(0);
   useEffect(()=>{
     let active=true;
-    setData(null);
+    setResult(null);
     setError('');
     if(!url) return;
     const fetchData=async()=>{
-      try {const next=await api(url); if(active){setData(next);setError('');}}
+      try {const next=await api(url); if(active){setResult({url,data:next});setError('');}}
       catch(problem){if(active)setError(problem.message);}
     };
     fetchData();
     const timer=interval ? setInterval(fetchData,interval) : undefined;
     return()=>{active=false;clearInterval(timer);};
   },[url,interval,revision]);
-  return {data,error,refresh:()=>refresh(value=>value+1)};
+  return {data:result?.url===url ? result.data : null,error,refresh:()=>refresh(value=>value+1)};
 }
 function ErrorText({error}){return error ? <p className="error" role="alert">{error}</p> : null;}
 function DataStatus({query}){return query.error ? <ErrorText error={query.error}/> : query.data===null ? <p role="status">Loading…</p> : null;}
@@ -202,15 +202,54 @@ function Reports({departments}){
   const [day,setDay]=useState('');
   const [department,setDepartment]=useState('');
   const query=useData('/reports/daily?'+new URLSearchParams({day,departmentId:department}));
+  const exportAction=useAction();
+  async function exportCsv(){
+    const params=new URLSearchParams({day:query.data.day,departmentId:department});
+    const response=await fetch('/api/reports/daily.csv?'+params,{headers:state.token?{Authorization:'Bearer '+state.token}:{}});
+    if(!response.ok){
+      const problem=await response.json().catch(()=>null);
+      throw new Error(problem?.error||'Unable to export report.');
+    }
+    const download=URL.createObjectURL(await response.blob());
+    const link=document.createElement('a');
+    link.href=download;
+    link.download='daily-report-'+query.data.day+'.csv';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(()=>URL.revokeObjectURL(download),1000);
+  }
   const stats=[['total','Tokens'],['completed','Completed'],['noShows','No-shows'],['cancelled','Cancelled'],['averageWaitMinutes','Average wait (min)'],['averageServiceMinutes','Average service (min)']];
   return <><h1>Daily reports</h1><section className="panel"><div className="actions"><label>Date<input type="date" value={day||query.data?.day||''} onChange={event=>setDay(event.target.value)}/></label>
     <DepartmentSelect list={departments} value={department} onChange={setDepartment} required={false} placeholder="All departments"/></div>
+    <button disabled={!query.data||exportAction.busy} onClick={()=>exportAction.run(exportCsv)}>Export CSV</button><ErrorText error={exportAction.error}/>
     <DataStatus query={query}/>{query.data&&<div className="stats">{stats.map(([key,label])=><div key={key}><strong>{query.data[key]===null?'—':Number(query.data[key].toFixed(1))}</strong><small>{label}</small></div>)}</div>}</section></>;
 }
-function Activity(){
-  const query=useData('/audit-events');
-  return <section className="panel"><h1>Activity log</h1><DataStatus query={query}/>{query.data?.length===0&&<p>No activity recorded.</p>}
-    <ul>{query.data?.map(({token,event},index)=><li key={index}><strong>{event.action.replaceAll('_',' ')} · {token}</strong><span>{event.actor} · {new Date(event.at).toLocaleString()}</span></li>)}</ul></section>;
+function Activity({departments}){
+  const [filters,setFilters]=useState({day:'',departmentId:'',number:''});
+  const [department,setDepartment]=useState('');
+  const [page,setPage]=useState(1);
+  const query=useData('/audit-events?'+new URLSearchParams({...filters,page}));
+  function applyFilters(event){
+    event.preventDefault();
+    const {day,number}=formValues(event);
+    setFilters({day,departmentId:department,number:number.trim()});
+    setPage(1);
+  }
+  return <section className="panel"><h1>Activity log</h1>
+    <form className="actions" onSubmit={applyFilters}>
+      <label>Date<input type="date" name="day"/></label>
+      <DepartmentSelect list={departments} value={department} onChange={setDepartment} required={false} placeholder="All departments"/>
+      <label>Token number<input name="number" maxLength="80"/></label>
+      <button>Apply filters</button>
+    </form>
+    <DataStatus query={query}/>{query.data?.items.length===0&&<p>No activity matches these filters.</p>}
+    <ul>{query.data?.items.map(({id,token,event})=><li key={id}><strong>{event.action.replaceAll('_',' ')} · {token}</strong><span>{event.actor} · {new Date(event.at).toLocaleString()}</span></li>)}</ul>
+    <div className="actions">
+      <button className="secondary" disabled={page===1||!query.data} onClick={()=>setPage(page-1)}>Previous</button>
+      <span>Page {page}</span>
+      <button className="secondary" disabled={!query.data?.hasNext} onClick={()=>setPage(page+1)}>Next</button>
+    </div></section>;
 }
 function Workspace(){
   const accountQuery=useData(state.token?'/auth/me':null);
@@ -226,7 +265,7 @@ function Workspace(){
   let page;
   if(path[0]==='admin'&&admin){
     if(section==='reports')page=<Reports departments={departments.data??[]}/>;
-    else if(section==='activity')page=<Activity/>;
+    else if(section==='activity')page=<Activity departments={departments.data??[]}/>;
     else if(['departments','rooms','staff'].includes(section))page=<Admin section={section} departments={departments.data??[]} refreshDepartments={departments.refresh}/>;
   }else if(path[0]==='staff'){
     if(section==='reception'&&reception)page=<Reception departments={departments.data??[]}/>;

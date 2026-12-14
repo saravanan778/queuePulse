@@ -27,7 +27,7 @@ For a single server, run `npm run build` and then `npm start`. Open http://local
 | /track/:trackingKey | Check queue position and room, including after transfer |
 | /display/:departmentId | Show current calls and waiting count on a public board |
 | /admin/departments, /admin/rooms, /admin/staff | Configure departments, room availability and personnel |
-| /admin/reports, /admin/activity | Daily summary and recent activity |
+| /admin/reports, /admin/activity | Daily summary with CSV export and recent activity |
 
 ## Architecture
 
